@@ -242,6 +242,7 @@ def push_snapshot(cfg, ka):
         print(f"snapshot failed: {e}", file=sys.stderr)
         return
     s["attention"] = [i for i in s["attention"] if not i.get("mirror_of")]
+    s["events"] = []
     s["ssh"] = cfg.get("self_ssh")
     path = cfg["snapshot_remote_path"]
     tmp = path + ".tmp"
