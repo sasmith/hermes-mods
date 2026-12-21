@@ -60,12 +60,33 @@ cards that wait on it so the user knows what this releases.
 **Retiring a blocked card the user drops** (e.g. a live test that never ran): `kanban_complete` with the
 card's `task_id` accepts `blocked` from a normal session. Comment first with what stays in place (patches,
 commits) and what was skipped, then complete with a summary saying the same; no status moves needed.
+**Notifications for cards this session didn't file and that aren't its project** (e.g. "PR attention" cards
+that a PR-followup cron creates unassigned, for work another session owns) belong to that other session.
+Acknowledge in one line and leave the card alone: don't summarise the review, offer options, or act on it.
+If they keep arriving here, fix the routing rather than ignoring them. `~/.hermes/scripts/notify-pr-chat.py`
+(a link to hermes-mods `scripts/notify-pr-chat.py`, tests in `tests/test_notify_pr_chat.py`; edit and test
+there) picks the "owning" chat by searching transcripts, so loose patterns misroute:
+- Match only the full `owner/repo#n`, the PR URL, or the branch name. A bare `#n` hits unrelated numbers
+  (`#119` inside `#119570`).
+- Skip messages that are themselves `[kanban] Task` / "PR attention needed on" notifications. Otherwise a
+  chat that once received a misrouted ping becomes the owner on the next run.
+- Rank by the number of matching messages, not by most recent activity. The busiest chat otherwise wins.
+- Keep the owner sticky: when the card already has a `local` sub (`hermes kanban notify-list <id> --json`),
+  reuse it and add no new subs.
+- With no matching chat (a PR opened outside Hermes), subscribe no chat at all. A "most recently active
+  chat" fallback sends the card to whatever unrelated chat is busy; the cron's own reply still reaches Bot
+  Chat.
+
+Then remove this chat's subs from those cards with `hermes kanban notify-unsubscribe <id> --platform local
+--chat-id <session>` (plus the `tui` row), and check `find_owning_chat` for each open PR resolves to the
+right session.
 Go global (the digest script below, all
 boards) only when the user says so ("globally", "all boards", "everything") or the session has no cards — then
 say it's a global view.
 
 **This user expects the session to track the cards it filed and tell them when one blocks, crashes or gives
-up**, not to discover stalls later. After every `kanban_create`, confirm a `tui` subscription (pitfall below).
+up**, not to discover stalls later. `kanban_create` subscribes the session as `platform=local`, which is the
+live delivery path; don't add `tui` subscriptions (pitfall below).
 When the user returns to the project or asks for state, check every card this session filed first and report
 any that sat blocked/crashed, with how long; time a card spent waiting unnoticed is the delay they notice.
 A decision the user keeps putting off (e.g. onboarding another person) stays on the list: this user wants
@@ -90,7 +111,25 @@ checks unblock their cards. Other flags: `--json`, `--max-chars N` (shrinks item
 Every board (`$HERMES_HOME/kanban.db` + `kanban/boards/*/kanban.db`, `_archived` skipped), read-only.
 A card is included when `status='blocked'` and its latest `blocked` event has kind `needs_input` or
 `capability`, or it was created blocked (`initial_status`) — then the body's structured keys or its
-`Blocked until:` line are the reason. `transient`/dependency blocks are not human work.
+`Blocked until:` line are the reason. `transient`/dependency blocks are not human work. A `triage` card is
+included when its latest `block_loop_detected` event has a human kind (a human ask that looped).
+
+## Waiting list across hosts (`kanban_attention.py`)
+
+`hands_digest.py` reads one Hermes home. For "everything waiting on me, on every host, oldest first", use
+hermes-mods `scripts/kanban_attention.py` (stdlib; imports this script's ask extraction):
+- `waiting [--remote user@host=LABEL] [--snapshot file.json]`: one list, oldest first, with how long each
+  card waited, the one-line ask and the exact command that answers it (an `ssh … '~/.local/bin/hermes kanban …'`
+  line for remote cards). Silent when empty. It also catches what this script misses: blocked after
+  `gave_up`, `review`, human `scheduled` asks, and `scheduled` cards with no live wake (wake time passed,
+  the cron ids/scripts named in the reason no longer exist, or no wake at all after 30 min).
+- `scan` (JSON for other hosts), `notify` (one message per card that newly needs a human, for a no-agent cron
+  delivering to a chat), `attend` (re-queues provider give-ups once a login probe passes and dead-wake
+  `scheduled` cards; never touches `needs_input`/`capability`; max 2 actions per card per day; comments each).
+- Watcher mirror cards (`MIRROR-OF:` line) and digest cards are skipped, so a mirrored card is not listed twice.
+- A host that may be off (a laptop) pushes its `scan` to the always-on host, which lists it from the snapshot
+  and flags it when older than 3 h. Tests: `tests/test_kanban_attention.py`.
+This user's wiring (box crons, Mac watcher, Slack DM) is in `remote-kanban-worker`.
 
 ## Block-reason format workers should write
 
@@ -165,10 +204,8 @@ ordering, grouping, check runner + auto-unblock through a fake `hermes` binary (
   detection.
 - Cards from `kanban_create` are subscribed as `platform=local` (mode notify+wake). The gateway delivers
   those to the desktop chat through its local-session adapter, so a `local` sub alone is normally enough;
-  the desktop/TUI poller only claims `platform=tui`. Adding a `tui` sub as well is a harmless belt and
-  braces: `hermes kanban notify-subscribe <id> --platform tui --chat-id "$HERMES_SESSION_KEY"`. Use the full
-  session key (`agent:main:local:dm:<session id>`), not the bare session id; the poller matches
-  `chat_id == session_key`. The key can change when the desktop app restarts, so re-check after one.
+  the gateway has no `tui` adapter, so `--platform tui` subscriptions never deliver (their cursors stay
+  stuck). Don't add them; check the `local` sub exists with `hermes kanban notify-list <id>`.
 - **When no card events reach the chat at all,** even with correct subscriptions, check the gateway side
   before re-subscribing. If the gateway's local-session adapter has no `gateway_runner` bound, every
   `local` ping is a silent no-op and every wake is quietly rewound. Check `gateway_state` for the running
@@ -228,9 +265,17 @@ ordering, grouping, check runner + auto-unblock through a fake `hermes` binary (
   `UPDATE kanban_notify_subs SET last_event_id=(SELECT coalesce(max(id),last_event_id) FROM task_events e
   WHERE e.task_id=kanban_notify_subs.task_id) WHERE platform IN ('local','tui')` in `~/.hermes/kanban.db`.
 - **Several cards `crashed` → `gave_up` in the same second with exit 78 ("terminal provider error: the
-  provider rejected this profile's credential")** is a transient provider or OAuth blip, not a card
-  problem, and it gives up without pinging the chat. Check `hermes auth list` (and that this session's own
-  calls work), then comment "resume from your branch and notes; don't redo finished work; approvals
+  provider rejected this profile's credential")** means the Anthropic pool had no working credential at
+  that moment, not a card problem. The pool can silently drop its primary entry, and the `claude_code`
+  fallback dies whenever the Claude Code CLI login expires (`invalid_grant`). Check `hermes auth list` and
+  `claude auth status` (loggedIn, email); if the CLI is logged out, ask the user to run `claude` → `/login`
+  (or `hermes auth add anthropic`). The same CLI login powers any project's subscription (claude-code)
+  generation backend, so workers using it block on it too; tell them not to fall back to paid API calls.
+  A `rate_limited` run ("quota wall") parks the card until the plan's usage resets, often many hours; if
+  every pool entry is the same Anthropic account there is nothing to rotate to. Say so, suggest adding a
+  second account (`hermes auth add anthropic`), and expect any short-lived login the card needs (AWS SSO)
+  to have lapsed by the time it resumes, so re-verify it before unblocking.
+  Once credentials work, comment "resume from your branch and notes; don't redo finished work; approvals
   stand" and `hermes kanban unblock` each. Read back status about 90 s later to confirm they're
   `running` with no new error. On any "ping" or status check, look for `gave_up` events on this session's
   cards, since nothing else surfaces them.
