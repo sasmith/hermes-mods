@@ -105,6 +105,21 @@ def test_collect_filters_human_blocks_and_boards(home):
     assert e["reason"] == "Sam says which Mac and when Alex is available."
 
 
+def test_collect_includes_human_triage_from_block_loop(tmp_path):
+    make_board(tmp_path / "kanban.db", [
+        {"id": "t_loop", "status": "triage", "kind": "needs_input"},
+        {"id": "t_inbox", "status": "triage", "kind": None},
+    ])
+    con = sqlite3.connect(tmp_path / "kanban.db")
+    con.execute("insert into task_events(task_id,kind,payload,created_at) values(?,?,?,?)",
+                ("t_loop", "block_loop_detected", json.dumps({"reason": "ACTION: restart the gateway",
+                                                              "kind": "needs_input"}), T0))
+    con.commit()
+    con.close()
+    cards = hd.collect(cfg(), tmp_path)
+    assert [(c["id"], c["reason"]) for c in cards] == [("t_loop", "ACTION: restart the gateway")]
+
+
 def test_parse_structured_single_line():
     st = hd.parse_structured("ACTION: tap the bear DEVICE: EchoEar UNBLOCKS-WHEN: hub sees tap CHECK: tapped 3 "
                              "DEADLINE: 2026-10-18T19:55-07:00")

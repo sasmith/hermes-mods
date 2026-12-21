@@ -152,13 +152,18 @@ def _ro(path: Path) -> sqlite3.Connection:
 def read_blocked(board: str, path: Path, include_initial=True) -> list[dict]:
     con = _ro(path)
     try:
+        # triage too: a block loop moves a human ask there (latest block_loop_detected carries it)
         rows = con.execute(
-            "select id, title, body, priority, block_kind, created_at from tasks where status='blocked'").fetchall()
+            "select id, title, body, priority, block_kind, created_at, status from tasks "
+            "where status in ('blocked', 'triage')").fetchall()
         cards = []
         for r in rows:
+            ev_kind = "block_loop_detected" if r["status"] == "triage" else "blocked"
             ev = con.execute(
-                "select payload, created_at from task_events where task_id=? and kind='blocked' "
-                "order by id desc limit 1", (r["id"],)).fetchone()
+                "select payload, created_at from task_events where task_id=? and kind=? "
+                "order by id desc limit 1", (r["id"], ev_kind)).fetchone()
+            if r["status"] == "triage" and not ev:
+                continue  # an ordinary triage inbox card, not a human ask
             payload = {}
             if ev and ev["payload"]:
                 try:
