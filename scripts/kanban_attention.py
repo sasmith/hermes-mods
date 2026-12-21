@@ -436,7 +436,7 @@ def attend_plan(scan: dict, state: dict, now=None, cap=2) -> list[dict]:
                          "why": "gave up on a provider/credential error; the credential works again (probe passed)"})
         elif it["kind"] == "scheduled_stale" and it["status"] == "scheduled":
             plan.append({"id": it["id"], "board": it["board"], "needs_probe": False,
-                         "why": f"scheduled with no live wake ({it.get('wake')}): {clip(it['ask'], 200)}"})
+                         "why": f"is scheduled with no live wake ({it.get('wake')}): {clip(it['ask'], 200)}"})
     return plan
 
 
